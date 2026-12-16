@@ -14,7 +14,10 @@
 //! - The toggle (F8): every
 //!   frame's copies go straight into read-back buffers of a pool, and a
 //!   writer thread saves each once the card has run its list, into
-//!   `record-toggle-<first frame>/`.
+//!   `record-toggle-<first frame>/`. `LARP_RECORD_AT` starts it once by
+//!   itself: at a present frame (`3000`) or so many seconds after the first
+//!   present (`90s`). `LARP_RECORD_FOR` stops a recording after so many
+//!   frames (3 when `LARP_RECORD_AT` is set, otherwise only F8 stops it).
 //!
 //! A copy goes into a buffer with the texture's placed footprint (the bytes
 //! a texture of the same format holds, row by row), as `PRB1` files hold
@@ -94,6 +97,26 @@ struct Config {
     chunk: u64,
     backlog: u64,
     session_cap: u64,
+    /// When continuous recording starts by itself (`LARP_RECORD_AT`).
+    at: Option<At>,
+    /// Frames a continuous recording lasts; 0: until F8 (`LARP_RECORD_FOR`).
+    for_frames: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    /// At the present of this frame.
+    Frame(u64),
+    /// This many seconds after the first present.
+    Seconds(f32),
+}
+
+fn parse_at(v: &str) -> Option<At> {
+    let v = v.trim();
+    match v.strip_suffix('s') {
+        Some(s) => s.trim().parse().ok().filter(|s: &f32| s.is_finite() && *s >= 0.0).map(At::Seconds),
+        None => v.parse().ok().map(At::Frame),
+    }
 }
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -136,7 +159,16 @@ fn read_config() -> Option<Config> {
         ok.then(|| [f[0], f[1], f[2], f[3]])
     });
     let mb = |name: &str, default: u64| var(name, default).max(1) << 20;
+    let at = std::env::var("LARP_RECORD_AT").ok().and_then(|v| {
+        let at = parse_at(&v);
+        if at.is_none() {
+            tracing::warn!("LARP_RECORD_AT: {v:?} is not a frame (3000) or seconds (90s); recording starts with F8 only");
+        }
+        at
+    });
     let c = Config {
+        for_frames: var("LARP_RECORD_FOR", if at.is_some() { 3u64 } else { 0 }),
+        at,
         watch,
         first: var("LARP_RECORD_FIRST", 4u32).max(1),
         copies: var("LARP_RECORD_COPIES", 64u32),
@@ -1190,6 +1222,28 @@ pub(crate) fn presented(frame: u64) {
             toggle_on(c, frame);
         }
     }
+    // LARP_RECORD_AT: once, unless F8 already started one.
+    static FIRST_PRESENT: OnceLock<std::time::Instant> = OnceLock::new();
+    let since = FIRST_PRESENT.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    static AUTO_DONE: AtomicBool = AtomicBool::new(false);
+    if let Some(at) = c.at
+        && !AUTO_DONE.load(Relaxed)
+        && due(at, frame, since)
+    {
+        AUTO_DONE.store(true, Relaxed);
+        if !TOGGLE.load(Relaxed) {
+            tracing::info!("pass recorder: LARP_RECORD_AT {at:?} reached at frame {frame}, recording {} frames", c.for_frames);
+            toggle_on(c, frame);
+        }
+    }
+    if c.for_frames > 0
+        && TOGGLE.load(Relaxed)
+        && let Some(first) = lock(&SESSION).as_ref().map(|s| s.first)
+        && frame + 1 >= first + c.for_frames
+    {
+        toggle_off(frame, "LARP_RECORD_FOR");
+        tracing::info!("pass recorder: recorded frames {first}..={frame} (LARP_RECORD_FOR)");
+    }
     let flash = if c.flash { flash_poll() } else { None };
     if let Some((at_frame, blocks, score)) = flash {
         TRIGGERS[0].fetch_add(1, Relaxed);
@@ -1201,6 +1255,15 @@ pub(crate) fn presented(frame: u64) {
         if written > c.session_cap {
             toggle_off(frame, "the session's bytes on disk reached LARP_RECORD_TOGGLE_GB");
         }
+    }
+}
+
+/// Whether `LARP_RECORD_AT` is reached at the present of `frame`, `since`
+/// seconds after the first present.
+fn due(at: At, frame: u64, since: f32) -> bool {
+    match at {
+        At::Frame(n) => frame >= n,
+        At::Seconds(s) => since >= s,
     }
 }
 
@@ -2082,4 +2145,27 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_at_reads_frames_and_seconds() {
+        assert_eq!(parse_at("3000"), Some(At::Frame(3000)));
+        assert_eq!(parse_at(" 90s "), Some(At::Seconds(90.0)));
+        assert_eq!(parse_at("1.5s"), Some(At::Seconds(1.5)));
+        assert_eq!(parse_at("-2s"), None);
+        assert_eq!(parse_at("soon"), None);
+        assert_eq!(parse_at(""), None);
+    }
+
+    #[test]
+    fn record_at_is_due_from_its_frame_or_second_on() {
+        assert!(!due(At::Frame(100), 99, 1e9));
+        assert!(due(At::Frame(100), 100, 0.0));
+        assert!(!due(At::Seconds(90.0), u64::MAX, 89.9));
+        assert!(due(At::Seconds(90.0), 0, 90.0));
+    }
 }
