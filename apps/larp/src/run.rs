@@ -409,6 +409,14 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
             }
         }
     }
+    // FSR Ray Regeneration: whether this device runs AMD's denoiser
+    // (RDNA 4 and later). Asked for only.
+    if larp_hle::rayregen::asked() {
+        match larp_hle::rayregen::prepare() {
+            Ok(line) => println!("dlss           FSR Ray Regeneration: {line}"),
+            Err(why) => println!("dlss           FSR Ray Regeneration not there: {why}"),
+        }
+    }
     if !ready {
         crate::hooks::upscaler_fallback(image.base(), &mode);
         not_used("none of DLSS, FSR and XeSS is there");

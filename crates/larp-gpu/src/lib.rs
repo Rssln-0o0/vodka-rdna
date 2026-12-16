@@ -59,6 +59,7 @@ pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;
 pub mod rr;
+pub mod rayregen;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
