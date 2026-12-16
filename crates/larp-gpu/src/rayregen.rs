@@ -2,7 +2,7 @@
 //! (`amd_fidelityfx_denoiser_dx12.dll`, FSR SDK 2.4.0, Ray Regeneration
 //! 1.2.1), the AMD counterpart of DLSS Ray Reconstruction ([`crate::rr`]).
 //!
-//! Asked for by `LARP_RAYREGEN=1`. The library sits beside the FidelityFX
+//! Asked for by `settings.ini` `ray_regeneration = on` (the launcher's and the menu's switch) or `LARP_RAYREGEN=1`. The library sits beside the FidelityFX
 //! loader in `LARP_FSR_PATH` and is reached through the same five calls
 //! ([`crate::ffx`]); its descriptions are those of the SDK's
 //! `denoisers/include/ffx_denoiser.h`.
@@ -125,10 +125,56 @@ fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
-/// Whether Ray Regeneration is asked for (`LARP_RAYREGEN=1`).
+/// The menu's choice (`settings.ini` `ray_regeneration`): 0 unset (the
+/// environment's), 1 off, 2 on.
+static ASKED_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The menu's choice, live: `None` its default (`LARP_RAYREGEN`). Turned
+/// off, the context and textures go once the lists naming them have run;
+/// turned on again, the denoiser starts from an empty history.
+pub fn ask(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ASKED_OVERRIDE.store(code, Relaxed);
+    if !asked() {
+        pass::release_targets();
+        *RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Whether Ray Regeneration is asked for: the menu's choice, else
+/// `LARP_RAYREGEN=1`.
 pub fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| env_on("LARP_RAYREGEN"))
+    match ASKED_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ASKED: OnceLock<bool> = OnceLock::new();
+            *ASKED.get_or_init(|| env_on("LARP_RAYREGEN"))
+        }
+    }
+}
+
+/// How it stands, for the menu.
+pub fn status() -> String {
+    match PREPARED.get() {
+        Some(Err(why)) => return format!("Unavailable: {why}."),
+        None => return "Not checked yet.".to_owned(),
+        Some(Ok(_)) => {}
+    }
+    if GIVEN_UP.load(Relaxed) {
+        return "Stopped after the runtime refused it; the title's own denoiser is used.".to_owned();
+    }
+    if !asked() {
+        return "Off (the title's own reflection denoiser).".to_owned();
+    }
+    match DENOISED.load(Relaxed) {
+        0 => "On (waiting for ray-traced reflections; needs FSR upscaling).".to_owned(),
+        n => format!("Active ({n} frames denoised, {} kept the title's).", SKIPPED.load(Relaxed)),
+    }
 }
 
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();

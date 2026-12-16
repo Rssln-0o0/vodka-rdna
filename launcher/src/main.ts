@@ -273,6 +273,11 @@ function isNvidiaGpu(): boolean {
   return Boolean(hardware?.gpu && /nvidia|geforce|rtx|gtx/i.test(hardware.gpu))
 }
 
+/** An AMD Radeon RX 9000 / Radeon AI PRO R9000 (RDNA 4): the cards FSR Ray Regeneration runs on. */
+function isRdna4Gpu(): boolean {
+  return Boolean(hardware?.gpu && /\b(rx\s*9\d{3}|ai\s*pro\s*r9\d{3})\b/i.test(hardware.gpu))
+}
+
 function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
@@ -311,6 +316,7 @@ function frameGeneratorOptions(): SegmentedOption[] {
  * An unread card is left alone so a later read cannot undo nothing.
  */
 function dropNvidiaOnlySettings(): void {
+  dropRdna4OnlySettings()
   if (!hardware?.gpu || isNvidiaGpu()) return
   if (config?.launch && config.launch.dlssInt8 !== 'off') {
     config.launch.dlssInt8 = 'off'
@@ -322,6 +328,14 @@ function dropNvidiaOnlySettings(): void {
   }
   if (settingValue('frame_generator') === 'dlss') {
     saveTitleSetting('frame_generator', 'xess', 'Frame generator (DLSS needs NVIDIA)')
+  }
+}
+
+/** On a card known not to be RDNA 4, turn off FSR Ray Regeneration, which runs only there. */
+function dropRdna4OnlySettings(): void {
+  if (!hardware?.gpu || isRdna4Gpu() || !config?.paths?.dataDir) return
+  if (settingValue('ray_regeneration') === 'on') {
+    saveTitleSetting('ray_regeneration', 'off', 'Ray Regeneration (needs a Radeon RX 9000)')
   }
 }
 
@@ -609,6 +623,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if ((key === 'ray_reconstruction' || key === 'dlssInt8') && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Needs an NVIDIA GeForce RTX card.' }
   }
+  if (key === 'ray_regeneration' && !isRdna4Gpu()) {
+    return { disabled: true, offHint: 'Needs an AMD Radeon RX 9000 (RDNA 4) card.' }
+  }
   if (isGraphicsLocked() && (LOCKED_GRAPHICS_KEYS.has(key) || definitions.get(key)?.advanced)) {
     return {
       disabled: true,
@@ -626,6 +643,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
+    }
+  }
+  if (key === 'ray_regeneration') {
+    if (up === 'off' || up === 'dlss' || up === 'xess') {
+      return { disabled: true, offHint: 'Only when Upscaler is set to FSR or Auto.' }
     }
   }
   if (key === 'upscaler_sharpener') {

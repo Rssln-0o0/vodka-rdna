@@ -49,6 +49,8 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// FSR Ray Regeneration (`larp_gpu::rayregen`): 0 off, 1 on.
+    RayRegeneration,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -90,7 +92,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::RayRegeneration => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::AntiLag => Some("on"),
@@ -119,6 +121,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -493,6 +496,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "ray_regeneration",
+        page: Page::Picture,
+        label: "Ray Regeneration",
+        about: "Use AMD FSR Ray Regeneration to denoise ray-traced reflections. Needs an AMD Radeon RX 9000 (RDNA 4) and FSR upscaling; switches live.",
+        target: Target::RayRegeneration,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RAYREGEN"),
     },
     Setting {
         key: "frame_generation",

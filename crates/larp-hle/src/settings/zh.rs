@@ -83,6 +83,10 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "光线重建",
             "使用 DLSS 对光追反射与阴影降噪。需要 nvngx_dlssd.dll，启动时配置空间滤波器。",
         ),
+        "ray_regeneration" => (
+            "光线再生",
+            "使用 AMD FSR Ray Regeneration 对光追反射降噪。需要 AMD Radeon RX 9000 (RDNA 4) 和 FSR 超分；实时生效。",
+        ),
         "frame_generation" => (
             "帧生成",
             "在游戏帧之间生成插帧 (2x 至 4x；FSR 为 2x；XeSS 在 N/A 卡为 2x)。需开启 DLSS/FSR/XeSS 超分。",
