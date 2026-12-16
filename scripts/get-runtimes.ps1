@@ -141,6 +141,8 @@ $runtimes = @{
             (New-RuntimeFile 'amd_fidelityfx_loader_dx12.dll' 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB' 'signedbin/amd_fidelityfx_loader_dx12.dll')
             (New-RuntimeFile 'amd_fidelityfx_upscaler_dx12.dll' 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE' 'signedbin/amd_fidelityfx_upscaler_dx12.dll')
             (New-RuntimeFile 'amd_fidelityfx_framegeneration_dx12.dll' 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6' 'signedbin/amd_fidelityfx_framegeneration_dx12.dll')
+            # FSR Ray Regeneration (LARP_RAYREGEN=1), RDNA 4 only.
+            (New-RuntimeFile 'amd_fidelityfx_denoiser_dx12.dll' '4CA5182D5C8A855441E0C82673716E4776F9AFCFADFDB4225D2FC6113B0F853C' 'signedbin/amd_fidelityfx_denoiser_dx12.dll')
             (New-RuntimeFile 'LICENSE.md' '32357259B965D6A8001E9E508BA60EDA6034027C5923A7D226FFBAFF813C2BFB' 'docs/license.md')
         )
     }

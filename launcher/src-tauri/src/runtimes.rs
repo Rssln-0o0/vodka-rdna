@@ -234,7 +234,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "fsr",
         title: "AMD FidelityFX 2.4.0",
-        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
+        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU; FSR Ray Regeneration on RDNA 4.",
         folder: "fsr",
         source: Source::Files {
             base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
@@ -254,6 +254,12 @@ const PACKAGES: &[Package] = &[
                 "amd_fidelityfx_framegeneration_dx12.dll",
                 "",
                 "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
+            ),
+            // FSR Ray Regeneration (`LARP_RAYREGEN=1`), RDNA 4 only.
+            Member::new(
+                "amd_fidelityfx_denoiser_dx12.dll",
+                "",
+                "4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c",
             ),
         ],
     },
