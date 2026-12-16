@@ -443,6 +443,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
+        // The camera, for the next frame's reflections denoised by FSR Ray
+        // Regeneration (resolved before this dispatch in a frame).
+        crate::rayregen::note_upscale(crate::rayregen::Upscale {
+            render: title.render,
+            jitter: title.jitter,
+            vectors_scale: title.vectors_scale,
+            planes: title.planes,
+            fov: title.fov,
+            reset: title.reset != 0,
+            depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+            vectors: named[2] as usize,
+        });
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(

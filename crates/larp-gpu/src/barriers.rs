@@ -580,6 +580,18 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// One `Barrier` call of the global barriers `globals` into `list`, a list
+/// of the layer's own or a title's host list (nothing for none).
+pub(crate) fn record_globals(list: &ID3D12GraphicsCommandList, globals: &[Global]) {
+    if globals.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, globals, &[]),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),

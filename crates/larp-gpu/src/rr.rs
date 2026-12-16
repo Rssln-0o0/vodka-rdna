@@ -610,6 +610,51 @@ pub(crate) fn gather(
     })
 }
 
+/// The guides FSR Ray Regeneration takes ([`crate::rayregen`]), made by the
+/// same conversion as Ray Reconstruction's from the G-buffer the title
+/// bound this frame at `render`: linear diffuse albedo, integrated specular
+/// albedo (`EnvBRDFApprox2`) and world normals with linear roughness in
+/// alpha, each `RGBA16F`. Not tied to DLSS: asked for where Ray
+/// Reconstruction is not ready (the two never run in one session, one being
+/// NVIDIA's and the other AMD's, and share the conversion's targets).
+pub(crate) fn denoiser_guides(
+    list: &HostList,
+    render: [u32; 2],
+) -> Result<(ID3D12Resource, ID3D12Resource, ID3D12Resource), String> {
+    let map = match map() {
+        None => return Err("LARP_RR_GBUFFER=none disables G-buffer detection".to_owned()),
+        Some(Err(why)) => return Err(format!("LARP_RR_GBUFFER invalid: {why}")),
+        Some(Ok(map)) => map,
+    };
+    let now = crate::queue::presented() + 1;
+    let Some(bound) = gbuffer::latest_for(render) else {
+        return Err(format!("G-buffer {} at {}x{} not yet seen", gbuffer::pass_key(&map.pass), render[0], render[1]));
+    };
+    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
+        return Err(format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
+    }
+    let mut held = Vec::new();
+    let mut get = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
+        let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
+        prepared_texture(list, addr, name, &mut held, render)
+    };
+    let albedo_in = get(map.albedo, "albedo")?;
+    let normals_in = get(map.normals, "normals")?;
+    let rough_in = get(map.roughness_slot(), "roughness")?;
+    let specular_in = get(map.specular, "specular")?;
+    let inputs = [
+        convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
+        convert::Input { texture: &normals_in, view_format: map.pass[map.normals] },
+        convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()] },
+        convert::Input { texture: &specular_in, view_format: map.pass[map.specular] },
+    ];
+    if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
+        return Err(format!("normals: {why}"));
+    }
+    let made = convert::record(list, render, convert::Kinds::of(map), &inputs, None, None, view())?;
+    Ok((made.albedo, made.specular, made.normals))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

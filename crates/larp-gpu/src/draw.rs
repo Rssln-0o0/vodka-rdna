@@ -4888,6 +4888,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        self.after_dispatch(list, p);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5789,19 +5790,44 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::ready() {
+        let regeneration = crate::rayregen::active();
+        if !crate::rr::ready() && !regeneration {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        if p.stages.iter().any(|s| s.shader.hash == crate::rayregen::RESOLVE) {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.stages.iter().any(|s| s.shader.hash == crate::rayregen::FILTER)
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
+            if regeneration {
+                crate::rayregen::note_hit_distance(resource);
+            }
+        }
+    }
+
+    /// After a dispatch of `p` is recorded: FSR Ray Regeneration over the
+    /// title's reflection temporal resolve ([`crate::rayregen`]), which
+    /// reads the textures the resolve's tables name (table `t<root>+<entry>`,
+    /// eight dwords an entry). Our passes leave the list in a state of
+    /// their own: the next draw or dispatch sets the title's again.
+    fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::rayregen::active() || !p.stages.iter().any(|s| s.shader.hash == crate::rayregen::RESOLVE) {
+            return;
+        }
+        let entry = |root: u8, entry: u32| self.resolve_table_resource(true, root, entry * 8);
+        let title = crate::rayregen::Title {
+            radiance: entry(1, 13),
+            depth: entry(1, 9),
+            motion: entry(0, 66),
+            history: entry(1, 16),
+        };
+        if crate::rayregen::after_resolve(list, &title) {
+            self.after_foreign(list);
         }
     }
     /// The host slot of the title's slot that the table entry `u` names,
@@ -7993,6 +8019,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            self.after_dispatch(list, p);
         } else {
             inc_drawn();
         }

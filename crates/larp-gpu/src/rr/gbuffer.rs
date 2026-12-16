@@ -81,7 +81,7 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 }
 
 pub(crate) fn active() -> bool {
-    super::ready() || probe_frames().is_some()
+    super::ready() || crate::rayregen::active() || probe_frames().is_some()
 }
 
 fn probe_frames() -> Option<u64> {
