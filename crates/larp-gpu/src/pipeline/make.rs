@@ -1325,7 +1325,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let lazy = lazy_pipelines();
     START.call_once(|| {
         if lazy {
-            HOLD.store(true, Ordering::Relaxed);
+            set_worker_phase(&HOLD, true);
             LISTED_QUEUED.store(true, Ordering::Relaxed);
             tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
             progress();
@@ -1369,7 +1369,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
@@ -1466,13 +1466,12 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
-    AVAILABLE.notify_all();
+    set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
+    set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
     tracing::info!(
@@ -1529,8 +1528,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
-                    AVAILABLE.notify_all();
+                    set_worker_phase(&HOLD, false);
                     sync_driver_compiler_priority(false);
                     tracing::info!(
                         made,
@@ -1565,8 +1563,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
-        AVAILABLE.notify_all();
+        set_worker_phase(&HOLD, false);
     }
 }
 
@@ -1660,6 +1657,7 @@ const MAKING: u8 = 3;
 const GRAPHICS_SCAN: usize = 256;
 
 struct Queue {
+    bulk_limit: BulkLimit,
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few.
     compute_queued: VecDeque<Arc<Pending>>,
@@ -1683,6 +1681,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            bulk_limit: BulkLimit::Full,
             compute_queued: VecDeque::new(),
             preload_drawn: VecDeque::new(),
             preload_shadows: VecDeque::new(),
@@ -1692,6 +1691,36 @@ impl Queue {
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
+    }
+
+    // Called under QUEUE immediately before claiming work, including
+    // after a wakeup. No sleeping or driver work while holding this lock.
+    fn pause_for_memory(&mut self, worker: usize, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+        if worker == 0 || (self.requested.is_empty() && self.compute_queued.is_empty()
+            && self.preload_drawn.is_empty() && self.preload_shadows.is_empty()
+            && self.preload_other.is_empty() && self.queued.is_empty())
+        {
+            return false;
+        }
+        let available = sample();
+        let next = self.bulk_limit.update(available.map(|(commit, phys)| commit.min(phys)));
+        if next != self.bulk_limit {
+            self.bulk_limit = next;
+            if let Some((commit, phys)) = available
+                && next != BulkLimit::Full
+            {
+                static WARNED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+                if !WARNED[usize::from(next == BulkLimit::Critical)].swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        avail_commit_mb = commit >> 20,
+                        avail_phys_mb = phys >> 20,
+                        workers = next.slots(usize::MAX),
+                        "host pipeline workers: low Windows memory headroom, throttling bulk compile"
+                    );
+                }
+            }
+        }
+        worker >= next.slots(usize::MAX)
     }
 
     /// Worker `worker` made what it popped last.
@@ -1788,6 +1817,19 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+// Enqueuing each PSO wakes AVAILABLE. Memory waiters only need a timeout
+// or a phase change, otherwise a large batch wakes them for every push.
+static MEMORY_CHANGED: Condvar = Condvar::new();
+
+fn set_worker_phase(flag: &AtomicBool, active: bool) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    flag.store(active, Ordering::Relaxed);
+    if !bulk_building() {
+        queue.bulk_limit = BulkLimit::Full;
+    }
+    MEMORY_CHANGED.notify_all();
+    AVAILABLE.notify_all();
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1856,7 +1898,14 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
+        let bulk = bulk_building();
+        if bulk && queue.pause_for_memory(worker, avail_memory_headroom) {
+            queue.done(worker);
+            queue = MEMORY_CHANGED.wait_timeout(queue, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner()).0;
+            continue;
+        }
+        let popped = if bulk || worker < cap {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)
@@ -2043,75 +2092,48 @@ fn worker_count() -> (usize, usize) {
 /// physical free RAM (`ullAvailPhys`): monitoring both prevents high-core
 /// compile bursts from exhausting physical RAM and disk-thrashing a System
 /// Managed pagefile while virtual commit still looks healthy (#239).
-fn avail_memory_headroom() -> Option<(u64, u64)> {
+pub(super) fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
 }
 
-/// The commit/physical RAM headroom under which bulk compilation is throttled to
-/// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
-/// [`effective_compile_slots`]).
+// Staged admission adapted from skuza-oss/vodka v0.7.0 (ad61e457).
+const CRITICAL_BYTES: u64 = 1 << 30;
 const COMMIT_LOW_BYTES: u64 = 2 << 30;
-/// The workers that keep compiling while memory headroom is low.
+const RESUME_BYTES: u64 = 3 << 30;
 const THROTTLED_WORKERS: usize = 2;
 
-/// How many of `max_threads` offline compile threads (`larp` `translate` /
-/// `prepare-shaders --pipelines`) may compile at once with
-/// `commit_headroom` bytes left: all of them when it is not known or at
-/// [`COMMIT_LOW_BYTES`] and over, [`THROTTLED_WORKERS`] under it, as a
-/// run's bulk compile ([`wait_for_commit_headroom`]). Never none.
-pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Option<u64>) -> usize {
-    let max = max_threads.max(1);
-    match commit_headroom {
-        Some(headroom) if headroom < COMMIT_LOW_BYTES => max.min(THROTTLED_WORKERS),
-        _ => max,
+// #244: two workers still exhausted physical memory. Limit new starts
+// without suspending a job after it has already left the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkLimit {
+    Full,
+    Low,
+    Critical,
+}
+
+impl BulkLimit {
+    fn update(self, headroom: Option<u64>) -> Self {
+        match headroom {
+            Some(n) if n < CRITICAL_BYTES || (self == Self::Critical && n < COMMIT_LOW_BYTES) => Self::Critical,
+            Some(n) if n < COMMIT_LOW_BYTES || (self != Self::Full && n < RESUME_BYTES) => Self::Low,
+            _ => Self::Full,
+        }
+    }
+
+    fn slots(self, max_threads: usize) -> usize {
+        let max = max_threads.max(1);
+        match self {
+            Self::Full => max,
+            Self::Low => max.min(THROTTLED_WORKERS),
+            Self::Critical => 1,
+        }
     }
 }
 
-/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
-/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
-/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
-/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
-/// popped jobs.
-fn wait_for_commit_headroom(worker: usize) {
-    const RESUME_BYTES: u64 = 3 << 30;
-    const SAMPLE_STRIDE: u64 = 8;
-
-    static CHECKS: AtomicU64 = AtomicU64::new(0);
-    static THROTTLED: AtomicBool = AtomicBool::new(false);
-    static WARNED: AtomicBool = AtomicBool::new(false);
-
-    if worker < THROTTLED_WORKERS {
-        return;
-    }
-    let already = THROTTLED.load(Ordering::Relaxed);
-    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
-        return;
-    }
-    let Some((mut commit, mut phys)) = avail_memory_headroom() else {
-        return;
-    };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
-        return;
-    }
-    THROTTLED.store(true, Ordering::Relaxed);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            avail_commit_mb = commit >> 20,
-            avail_phys_mb = phys >> 20,
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
-        );
-    }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
-        std::thread::sleep(Duration::from_millis(100));
-        match avail_memory_headroom() {
-            Some((c, p)) => {
-                commit = c;
-                phys = p;
-            }
-            None => break,
-        }
-    }
-    THROTTLED.store(false, Ordering::Relaxed);
+/// The offline pool polls before each admission. Use the same entry thresholds
+/// as the live queue, without carrying hysteresis between independent runs.
+pub(crate) fn effective_compile_slots(max_threads: usize, headroom: Option<u64>) -> usize {
+    BulkLimit::Full.update(headroom).slots(max_threads)
 }
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
@@ -2363,7 +2385,10 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
+        // Keep worker zero available even if an earlier spawn failed.
+        let mut started = 0;
+        for _ in 0..while_held {
+            let i = started;
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
@@ -2383,8 +2408,6 @@ fn workers() -> bool {
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
-                        } else {
-                            wait_for_commit_headroom(i);
                         }
                         let asked = Instant::now();
                         let Some(p) = next(i, steady) else {
@@ -2405,6 +2428,7 @@ fn workers() -> bool {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
+                started += 1;
                 running = true;
             }
         }
@@ -2483,6 +2507,39 @@ mod tests {
     }
 
     #[test]
+    fn bulk_limits_recover_in_stages_without_parking_the_last_worker() {
+        let mut limit = BulkLimit::Full;
+        for (bytes, count) in [
+            (COMMIT_LOW_BYTES, 8),
+            (COMMIT_LOW_BYTES - 1, 2),
+            (CRITICAL_BYTES - 1, 1),
+            (COMMIT_LOW_BYTES - 1, 1),
+            (COMMIT_LOW_BYTES, 2),
+            (RESUME_BYTES - 1, 2),
+            (RESUME_BYTES, 8),
+        ] {
+            limit = limit.update(Some(bytes));
+            assert_eq!(limit.slots(8), count);
+        }
+        assert_eq!(BulkLimit::Critical.update(None), BulkLimit::Full);
+    }
+
+    #[test]
+    fn bulk_workers_recheck_headroom_before_claiming_the_only_job() {
+        for (commit, phys) in [(8 * GIB, 842 << 20), (296 << 20, 8 * GIB)] {
+            let mut queue = Queue::new();
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            assert!(!queue.pause_for_memory(2, || panic!("empty queue")));
+            assert_eq!(queue.push(&p, QUEUED), Some(true));
+            assert!(queue.pause_for_memory(1, || Some((commit, phys))));
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
+            assert!(queue.pause_for_memory(2, || Some((8 * GIB, COMMIT_LOW_BYTES))));
+            assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        }
+    }
+
+    #[test]
     fn offline_compile_slots_follow_the_bulk_throttle() {
         // Not known, or at the throttle's line and over: every thread.
         assert_eq!(effective_compile_slots(24, None), 24);
@@ -2490,7 +2547,9 @@ mod tests {
         assert_eq!(effective_compile_slots(24, Some(COMMIT_LOW_BYTES)), 24);
         // Under it: as many as a throttled run keeps compiling.
         assert_eq!(effective_compile_slots(24, Some(COMMIT_LOW_BYTES - 1)), THROTTLED_WORKERS);
-        assert_eq!(effective_compile_slots(24, Some(0)), THROTTLED_WORKERS);
+        assert_eq!(effective_compile_slots(24, Some(GIB)), THROTTLED_WORKERS);
+        assert_eq!(effective_compile_slots(24, Some(GIB - 1)), 1);
+        assert_eq!(effective_compile_slots(24, Some(0)), 1);
         // Never more than asked, never none.
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);

@@ -1275,11 +1275,11 @@ pub fn wait_until_all_made() {
 }
 
 /// How many of `max` threads compiling host pipelines may compile at once
-/// with the host's commit headroom now (`make::effective_compile_slots`):
+/// with the lower of free physical RAM and commit headroom (`make::effective_compile_slots`):
 /// for an offline warm of the cache, by the same line a run's bulk
 /// compile is throttled at.
 pub fn compile_slots(max: usize) -> usize {
-    make::effective_compile_slots(max, crate::host::available_commit_headroom())
+    make::effective_compile_slots(max, make::avail_memory_headroom().map(|(commit, phys)| commit.min(phys)))
 }
 
 /// Whether the program `hash` (16 hex digits) is one a run leaves out on this
