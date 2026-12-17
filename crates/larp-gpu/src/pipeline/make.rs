@@ -1693,17 +1693,26 @@ impl Queue {
         }
     }
 
-    // Called under QUEUE immediately before claiming work, including
-    // after a wakeup. No sleeping or driver work while holding this lock.
-    fn pause_for_memory(&mut self, worker: usize, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
-        if worker == 0 || (self.requested.is_empty() && self.compute_queued.is_empty()
-            && self.preload_drawn.is_empty() && self.preload_shadows.is_empty()
-            && self.preload_other.is_empty() && self.queued.is_empty())
-        {
+    fn has_bulk_work(&self) -> bool {
+        !self.requested.is_empty()
+            || !self.compute_queued.is_empty()
+            || !self.preload_drawn.is_empty()
+            || !self.preload_shadows.is_empty()
+            || !self.preload_other.is_empty()
+            || !self.queued.is_empty()
+    }
+
+    // Called under QUEUE immediately before claiming work, including after a wakeup.
+    fn pause_for_memory(
+        &mut self,
+        worker: usize,
+        available: Option<(u64, u64)>,
+        policy: MemoryThrottle,
+    ) -> bool {
+        if worker == 0 || !self.has_bulk_work() {
             return false;
         }
-        let available = sample();
-        let next = self.bulk_limit.update(available.map(|(commit, phys)| commit.min(phys)));
+        let next = self.bulk_limit.update(available, policy);
         if next != self.bulk_limit {
             self.bulk_limit = next;
             if let Some((commit, phys)) = available
@@ -1822,6 +1831,7 @@ static AVAILABLE: Condvar = Condvar::new();
 static MEMORY_CHANGED: Condvar = Condvar::new();
 
 fn set_worker_phase(flag: &AtomicBool, active: bool) {
+    // Must be called without QUEUE held: this function acquires it.
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     flag.store(active, Ordering::Relaxed);
     if !bulk_building() {
@@ -1887,6 +1897,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 }
 
 fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
+    let policy = memory_throttle();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
@@ -1898,13 +1909,20 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let bulk = bulk_building();
-        if bulk && queue.pause_for_memory(worker, avail_memory_headroom) {
-            queue.done(worker);
-            queue = MEMORY_CHANGED.wait_timeout(queue, Duration::from_millis(100))
-                .unwrap_or_else(|e| e.into_inner()).0;
-            continue;
+        if policy != MemoryThrottle::Disabled && bulk_building() && worker != 0 && queue.has_bulk_work() {
+            drop(queue);
+            let available = cached_memory_headroom();
+            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if bulk_building() && queue.pause_for_memory(worker, available, policy) {
+                queue.done(worker);
+                queue = MEMORY_CHANGED
+                    .wait_timeout(queue, Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
         }
+        let bulk = bulk_building();
         let popped = if bulk || worker < cap {
             queue.pop(worker)
         } else if worker < req_cap {
@@ -2096,11 +2114,68 @@ pub(super) fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
 }
 
+const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct MemorySample {
+    sampled_at: Option<Instant>,
+    available: Option<(u64, u64)>,
+}
+
+impl MemorySample {
+    fn get_or_refresh(
+        &mut self,
+        now: Instant,
+        sample: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Option<(u64, u64)> {
+        if self.sampled_at.is_none_or(|at| now.duration_since(at) >= MEMORY_SAMPLE_INTERVAL) {
+            self.sampled_at = Some(now);
+            self.available = sample();
+        }
+        self.available
+    }
+}
+
+// Called with QUEUE released; sampling Windows memory status must not stall draw threads.
+fn cached_memory_headroom() -> Option<(u64, u64)> {
+    static SAMPLE: OnceLock<Mutex<MemorySample>> = OnceLock::new();
+    SAMPLE
+        .get_or_init(|| Mutex::new(MemorySample::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_refresh(Instant::now(), avail_memory_headroom)
+}
+
 // Staged admission adapted from skuza-oss/vodka v0.7.0 (ad61e457).
 const CRITICAL_BYTES: u64 = 1 << 30;
 const COMMIT_LOW_BYTES: u64 = 2 << 30;
 const RESUME_BYTES: u64 = 3 << 30;
 const THROTTLED_WORKERS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryThrottle {
+    Disabled,
+    Legacy,
+    Staged,
+}
+
+fn parse_memory_throttle(value: Option<&str>) -> MemoryThrottle {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false") => MemoryThrottle::Disabled,
+        Some("legacy") => MemoryThrottle::Legacy,
+        _ => MemoryThrottle::Staged,
+    }
+}
+
+fn memory_throttle() -> MemoryThrottle {
+    static POLICY: OnceLock<MemoryThrottle> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let value = std::env::var("LARP_PIPELINE_MEMORY_THROTTLE").ok();
+        let policy = parse_memory_throttle(value.as_deref());
+        tracing::info!(?policy, "host pipeline memory throttle");
+        policy
+    })
+}
 
 // #244: two workers still exhausted physical memory. Limit new starts
 // without suspending a job after it has already left the queue.
@@ -2112,7 +2187,23 @@ enum BulkLimit {
 }
 
 impl BulkLimit {
-    fn update(self, headroom: Option<u64>) -> Self {
+    fn update(self, available: Option<(u64, u64)>, policy: MemoryThrottle) -> Self {
+        let headroom = match (policy, available) {
+            (MemoryThrottle::Disabled, _) => return Self::Full,
+            (MemoryThrottle::Legacy, Some((commit, _))) => Some(commit),
+            (MemoryThrottle::Staged, Some((commit, phys))) => Some(commit.min(phys)),
+            (_, None) => None,
+        };
+        if policy == MemoryThrottle::Legacy {
+            return match headroom {
+                Some(n)
+                    if n < COMMIT_LOW_BYTES || (self != Self::Full && n < RESUME_BYTES) =>
+                {
+                    Self::Low
+                }
+                _ => Self::Full,
+            };
+        }
         match headroom {
             Some(n) if n < CRITICAL_BYTES || (self == Self::Critical && n < COMMIT_LOW_BYTES) => Self::Critical,
             Some(n) if n < COMMIT_LOW_BYTES || (self != Self::Full && n < RESUME_BYTES) => Self::Low,
@@ -2132,8 +2223,16 @@ impl BulkLimit {
 
 /// The offline pool polls before each admission. Use the same entry thresholds
 /// as the live queue, without carrying hysteresis between independent runs.
-pub(crate) fn effective_compile_slots(max_threads: usize, headroom: Option<u64>) -> usize {
-    BulkLimit::Full.update(headroom).slots(max_threads)
+fn effective_compile_slots_for(
+    max_threads: usize,
+    available: Option<(u64, u64)>,
+    policy: MemoryThrottle,
+) -> usize {
+    BulkLimit::Full.update(available, policy).slots(max_threads)
+}
+
+pub(crate) fn effective_compile_slots(max_threads: usize, available: Option<(u64, u64)>) -> usize {
+    effective_compile_slots_for(max_threads, available, memory_throttle())
 }
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
@@ -2518,10 +2617,26 @@ mod tests {
             (RESUME_BYTES - 1, 2),
             (RESUME_BYTES, 8),
         ] {
-            limit = limit.update(Some(bytes));
+            limit = limit.update(Some((bytes, bytes)), MemoryThrottle::Staged);
             assert_eq!(limit.slots(8), count);
         }
-        assert_eq!(BulkLimit::Critical.update(None), BulkLimit::Full);
+        assert_eq!(BulkLimit::Critical.update(None, MemoryThrottle::Staged), BulkLimit::Full);
+        assert_eq!(
+            BulkLimit::Full.update(Some((COMMIT_LOW_BYTES - 1, 8 * GIB)), MemoryThrottle::Legacy),
+            BulkLimit::Low
+        );
+        assert_eq!(
+            BulkLimit::Low.update(Some((RESUME_BYTES - 1, 8 * GIB)), MemoryThrottle::Legacy),
+            BulkLimit::Low
+        );
+        assert_eq!(
+            BulkLimit::Low.update(Some((RESUME_BYTES, 8 * GIB)), MemoryThrottle::Legacy),
+            BulkLimit::Full
+        );
+        assert_eq!(
+            BulkLimit::Critical.update(Some((0, 0)), MemoryThrottle::Disabled),
+            BulkLimit::Full
+        );
     }
 
     #[test]
@@ -2529,12 +2644,12 @@ mod tests {
         for (commit, phys) in [(8 * GIB, 842 << 20), (296 << 20, 8 * GIB)] {
             let mut queue = Queue::new();
             let p = Arc::new(Pending::new(Vec::new(), None));
-            assert!(!queue.pause_for_memory(2, || panic!("empty queue")));
+            assert!(!queue.pause_for_memory(2, None, MemoryThrottle::Staged));
             assert_eq!(queue.push(&p, QUEUED), Some(true));
-            assert!(queue.pause_for_memory(1, || Some((commit, phys))));
+            assert!(queue.pause_for_memory(1, Some((commit, phys)), MemoryThrottle::Staged));
             assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
-            assert!(queue.pause_for_memory(2, || Some((8 * GIB, COMMIT_LOW_BYTES))));
-            assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
+            assert!(queue.pause_for_memory(2, Some((8 * GIB, COMMIT_LOW_BYTES)), MemoryThrottle::Staged));
+            assert!(!queue.pause_for_memory(0, None, MemoryThrottle::Staged));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         }
     }
@@ -2542,18 +2657,72 @@ mod tests {
     #[test]
     fn offline_compile_slots_follow_the_bulk_throttle() {
         // Not known, or at the throttle's line and over: every thread.
-        assert_eq!(effective_compile_slots(24, None), 24);
-        assert_eq!(effective_compile_slots(24, Some(64 * GIB)), 24);
-        assert_eq!(effective_compile_slots(24, Some(COMMIT_LOW_BYTES)), 24);
+        assert_eq!(effective_compile_slots_for(24, None, MemoryThrottle::Staged), 24);
+        assert_eq!(effective_compile_slots_for(24, Some((64 * GIB, 64 * GIB)), MemoryThrottle::Staged), 24);
+        assert_eq!(
+            effective_compile_slots_for(24, Some((COMMIT_LOW_BYTES, COMMIT_LOW_BYTES)), MemoryThrottle::Staged),
+            24
+        );
         // Under it: as many as a throttled run keeps compiling.
-        assert_eq!(effective_compile_slots(24, Some(COMMIT_LOW_BYTES - 1)), THROTTLED_WORKERS);
-        assert_eq!(effective_compile_slots(24, Some(GIB)), THROTTLED_WORKERS);
-        assert_eq!(effective_compile_slots(24, Some(GIB - 1)), 1);
-        assert_eq!(effective_compile_slots(24, Some(0)), 1);
+        assert_eq!(
+            effective_compile_slots_for(24, Some((COMMIT_LOW_BYTES - 1, 8 * GIB)), MemoryThrottle::Staged),
+            THROTTLED_WORKERS
+        );
+        assert_eq!(effective_compile_slots_for(24, Some((GIB, GIB)), MemoryThrottle::Staged), THROTTLED_WORKERS);
+        assert_eq!(effective_compile_slots_for(24, Some((GIB - 1, GIB)), MemoryThrottle::Staged), 1);
+        assert_eq!(effective_compile_slots_for(24, Some((0, 0)), MemoryThrottle::Staged), 1);
+        assert_eq!(
+            effective_compile_slots_for(24, Some((8 * GIB, GIB - 1)), MemoryThrottle::Legacy),
+            24,
+            "legacy mode ignores physical-only pressure"
+        );
+        assert_eq!(
+            effective_compile_slots_for(24, Some((COMMIT_LOW_BYTES - 1, 8 * GIB)), MemoryThrottle::Legacy),
+            THROTTLED_WORKERS
+        );
+        assert_eq!(effective_compile_slots_for(24, Some((0, 0)), MemoryThrottle::Disabled), 24);
         // Never more than asked, never none.
-        assert_eq!(effective_compile_slots(1, Some(0)), 1);
-        assert_eq!(effective_compile_slots(0, None), 1);
-        assert_eq!(effective_compile_slots(0, Some(0)), 1);
+        assert_eq!(effective_compile_slots_for(1, Some((0, 0)), MemoryThrottle::Staged), 1);
+        assert_eq!(effective_compile_slots_for(0, None, MemoryThrottle::Staged), 1);
+        assert_eq!(effective_compile_slots_for(0, Some((0, 0)), MemoryThrottle::Staged), 1);
+    }
+
+    #[test]
+    fn memory_throttle_switch_accepts_off_and_legacy_modes() {
+        assert_eq!(parse_memory_throttle(None), MemoryThrottle::Staged);
+        assert_eq!(parse_memory_throttle(Some("0")), MemoryThrottle::Disabled);
+        assert_eq!(parse_memory_throttle(Some(" OFF ")), MemoryThrottle::Disabled);
+        assert_eq!(parse_memory_throttle(Some("legacy")), MemoryThrottle::Legacy);
+    }
+
+    #[test]
+    fn memory_status_samples_are_cached_for_one_hundred_milliseconds() {
+        let now = Instant::now();
+        let mut sample = MemorySample::default();
+        let mut calls = 0;
+        assert_eq!(
+            sample.get_or_refresh(now, || {
+                calls += 1;
+                Some((1, 2))
+            }),
+            Some((1, 2))
+        );
+        assert_eq!(
+            sample.get_or_refresh(now + Duration::from_millis(99), || {
+                calls += 1;
+                Some((3, 4))
+            }),
+            Some((1, 2))
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            sample.get_or_refresh(now + MEMORY_SAMPLE_INTERVAL, || {
+                calls += 1;
+                Some((3, 4))
+            }),
+            Some((3, 4))
+        );
+        assert_eq!(calls, 2);
     }
 
     #[test]
