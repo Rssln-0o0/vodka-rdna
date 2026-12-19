@@ -707,7 +707,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
     let end = at.saturating_add(len);
     // Keep manual write notes ordered with kernel resets on the same pages.
-    // As in `writes_marked`, these stripes precede any AHEAD lock.
+    // As in `writes_marked_into`, these stripes precede any AHEAD lock.
     let _ww = lock_write_watch(at, end);
     let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
     if !ahead.kept {
@@ -931,17 +931,7 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
 /// [`writes_into`] that also records per-2 MiB chunk marks into `marks`
 /// under the same journal shard lock (`LARP_COLD_SKIP`,
 /// `crate::shadow::cold_skip`).
-pub(crate) fn writes_marked(
-    start: usize,
-    end: usize,
-    guarded: bool,
-    marks: Option<&mut Vec<(usize, u64)>>,
-) -> Option<(u64, Vec<(usize, u64)>)> {
-    let mut out = Vec::new();
-    writes_marked_into(start, end, guarded, marks, &mut out).map(|now| (now, out))
-}
-
-fn writes_marked_into(
+pub(crate) fn writes_marked_into(
     start: usize,
     end: usize,
     guarded: bool,
@@ -975,9 +965,7 @@ fn writes_marked_into(
     // A known view: the kernel asking would fail.
     if guarded && known_view(first * PAGE) {
         crate::vmcalls::spared();
-        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
-        out.extend(fresh);
-        return Some(now);
+        return writes_guarded_marked_into(start, end, marks, out);
     }
     let ww = lock_write_watch(first * PAGE, last * PAGE);
     if AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
@@ -995,9 +983,7 @@ fn writes_marked_into(
         if !guarded {
             return None;
         }
-        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
-        out.extend(fresh);
-        return Some(now);
+        return writes_guarded_marked_into(start, end, marks, out);
     };
     #[cfg(feature = "diagnostics")]
     calls::covered(first, last, start, end);
@@ -1076,19 +1062,23 @@ pub(crate) fn clean_guarded_or_journal(
 
 /// [`writes`] for memory already known to be guarded `MEM_MAPPED` view
 /// memory: skips the `GetWriteWatch` syscall (which always fails on views).
-pub(crate) fn writes_guarded_marked(
+/// Fills the caller's `out` (cleared first), as [`writes_into`] does.
+pub(crate) fn writes_guarded_marked_into(
     start: usize,
     end: usize,
     marks: Option<&mut Vec<(usize, u64)>>,
-) -> Option<(u64, Vec<(usize, u64)>)> {
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
+    out.clear();
     if start >= end {
-        return Some((ASKED.load(Ordering::Acquire), Vec::new()));
+        return Some(ASKED.load(Ordering::Acquire));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
     if light_refresh() && PUBLISHED.all(bfirst, blast) {
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        return Some((now, journal_read_range_marked(first, last, marks)));
+        journal_read_range_into(first, last, marks, out);
+        return Some(now);
     }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1101,23 +1091,32 @@ pub(crate) fn writes_guarded_marked(
         add(C::Watches, 1);
         add(C::WatchUs, guard_us);
     }
-    let (now, out) = if guarded.is_empty() {
+    let now = if guarded.is_empty() {
         drop(pending_note);
         wait_pending_journal_notes(first, last);
-        let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        let out = journal_read_range_marked(first, last, marks);
-        (now, out)
+        ASKED.fetch_add(1, Ordering::AcqRel) + 1
     } else {
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
         let whole: Vec<(usize, u16)> = guarded.into_iter().map(|p| (p, u16::MAX)).collect();
         let _ = journal_record_and_read_marked(&whole, now, 0, 0, false, None);
         drop(pending_note);
         wait_pending_journal_notes(first, last);
-        let out = journal_read_range_marked(first, last, marks);
-        (now, out)
+        now
     };
+    journal_read_range_into(first, last, marks, out);
     publish_clean(bfirst, blast);
-    Some((now, out))
+    Some(now)
+}
+
+/// [`writes_guarded_marked_into`] with a newly allocated list for tests.
+#[cfg(test)]
+fn writes_guarded_marked(
+    start: usize,
+    end: usize,
+    marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    writes_guarded_marked_into(start, end, marks, &mut out).map(|now| (now, out))
 }
 
 /// Guarded blocks of view memory.
@@ -3856,6 +3855,70 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+
+    /// Every way an asking of view memory ends leaves in a reused list what
+    /// it leaves in a new one, whatever the last use left there.
+    #[test]
+    fn a_reused_list_holds_only_the_writes_of_the_last_asking() {
+        const STALE: (usize, u64) = (usize::MAX, u64::MAX);
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LIGHT_REFRESH_HERE.set(Some(true));
+        let view = MappedView::new(3);
+        let (start, end) = (view.base, view.base + view.len);
+        let page = start / PAGE;
+        let pages = |out: &[(usize, u64)]| out.iter().map(|w| w.0).collect::<Vec<_>>();
+        let mut out = vec![STALE; 64];
+        let (at, capacity) = (out.as_ptr(), out.capacity());
+
+        // The first asking guards the blocks and finds all of them written.
+        let mut marks = Vec::new();
+        let now = writes_guarded_marked_into(start, end, Some(&mut marks), &mut out).expect("view");
+        assert_eq!(out, [(page, now), (page + 1, now), (page + 2, now)]);
+        assert!(!marks.is_empty());
+
+        // Published as clean: the journal alone, by both ways in.
+        let first = out.clone();
+        out.fill(STALE);
+        assert!(writes_guarded_marked_into(start, end, None, &mut out).expect("view") > now);
+        assert_eq!(out, first);
+        out.fill(STALE);
+        assert!(writes_marked_into(start, end, true, None, &mut out).expect("view") > now);
+        assert_eq!(out, first);
+        // Fewer pages than the use before.
+        assert!(writes_marked_into(start + PAGE, start + 2 * PAGE, true, None, &mut out).is_some());
+        assert_eq!(pages(&out), [page + 1]);
+
+        // A block written since is open again: found through the guards.
+        // SAFETY: inside the mapped view; its guard is opened by the handler.
+        unsafe { std::ptr::write_volatile((start + PAGE) as *mut u8, 1) };
+        out.fill(STALE);
+        let later = writes_marked_into(start, end, true, None, &mut out).expect("view");
+        assert_eq!(out, [(page, now), (page + 1, later), (page + 2, now)]);
+
+        // Light refresh off: the guards are asked and none was opened.
+        LIGHT_REFRESH_HERE.set(Some(false));
+        let before = out.clone();
+        out.fill(STALE);
+        assert!(writes_guarded_marked_into(start, end, None, &mut out).is_some());
+        assert_eq!(out, before);
+        assert_eq!(writes_guarded_marked(start, end, None).expect("view").1, before);
+        LIGHT_REFRESH_HERE.set(Some(true));
+
+        // Nothing asked, and nothing that can say: empty, not the last use's.
+        out.push(STALE);
+        assert!(writes_guarded_marked_into(start, start, None, &mut out).is_some());
+        assert!(out.is_empty());
+        out.push(STALE);
+        assert!(writes_marked_into(start, start, true, None, &mut out).is_some());
+        assert!(out.is_empty());
+        let heap = vec![0u8; 4 * PAGE];
+        let inside = (heap.as_ptr() as usize).next_multiple_of(PAGE);
+        out.push(STALE);
+        assert_eq!(writes_marked_into(inside, inside + PAGE, false, None, &mut out), None);
+        assert!(out.is_empty());
+        assert_eq!((out.as_ptr(), out.capacity()), (at, capacity));
+        LIGHT_REFRESH_HERE.set(None);
     }
 
     #[test]

@@ -285,10 +285,57 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pages of an asking with their last writes, or marks of 2 MiB chunks.
+type Noted = Vec<(usize, u64)>;
+
 thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
-    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable lists ([`Scratch`]) for the writes an asking of
+    /// `crate::watch` finds and for its chunk marks (`LARP_COLD_SKIP`), so
+    /// refreshes do not allocate and free a fresh one on every range check.
+    static WATCH_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+    static MARKS_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// One of this thread's reusable lists, empty when taken. It is taken out of
+/// its place and not borrowed there: a use inside another use (title memory
+/// is read and notices are made while the list is held) finds the place
+/// empty and works on a list of its own. It goes back emptied, on an unwind
+/// too, and without its memory if one large range grew it past
+/// `crate::host::KEEP_BYTES`, so a thread keeps that much of each at most.
+struct Scratch {
+    list: Noted,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>,
+}
+
+impl Scratch {
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>) -> Self {
+        // (A thread that is ending has no place any more.)
+        let list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        debug_assert!(list.is_empty());
+        Self { list, home }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Noted;
+    fn deref(&self) -> &Noted {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Noted {
+        &mut self.list
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -654,8 +701,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -695,7 +742,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -2998,8 +3045,12 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
-        pending.retain(|r| !free.contains(r));
+        if free.len() <= 4 {
+            pending.retain(|r| !free.contains(r));
+        } else {
+            let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
+            pending.retain(|r| !free.contains(r));
+        }
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3128,20 +3179,20 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                let stale: Vec<usize> = written
-                    .iter()
-                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|&(page, _)| page)
-                    .collect();
-                Some((now, stale))
-            }) else {
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                written
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
+                    .collect()
+            };
+            drop(written);
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3345,7 +3396,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let mut written = Scratch::take(&WATCH_SCRATCH);
+                if let Some(now) = crate::watch::writes_marked_into(first, last, true, None, &mut written) {
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3377,6 +3429,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
+                drop(written);
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
@@ -3464,14 +3517,16 @@ impl Shadow {
             }
 
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let mut marks = Scratch::take(&MARKS_SCRATCH);
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                if let Some(now) = crate::watch::writes_guarded_marked_into(
+                    from, to, skip.then_some(&mut *marks), &mut written,
+                )
                 {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3499,8 +3554,9 @@ impl Shadow {
                 marks.clear();
             }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
+            if let Some(now) = crate::watch::writes_marked_into(
+                from, to, false, skip.then_some(&mut *marks), &mut written,
+            )
             {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3540,8 +3596,9 @@ impl Shadow {
             }
 
             marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+            if let Some(now) = crate::watch::writes_guarded_marked_into(
+                from, to, skip.then_some(&mut *marks), &mut written,
+            )
             {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -6818,5 +6875,162 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+}
+
+#[cfg(test)]
+mod range_bookkeeping_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    /// A fixed sequence, so a failure repeats.
+    fn steps(mut x: u64) -> impl FnMut(u64) -> u64 {
+        move |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        }
+    }
+
+    /// Ranges as the title declares them: page and 256 byte aligned starts
+    /// close together, and ends that several starts share.
+    fn range(next: &mut impl FnMut(u64) -> u64) -> (usize, usize) {
+        let step = if next(2) == 0 { PAGE } else { 256 };
+        let a = 0x7_0000_0000usize + next(24) as usize * step;
+        (a, a + (1 + next(3) as usize) * step)
+    }
+
+    #[test]
+    fn pending_matches_a_list_searched_from_the_start() {
+        let mut next = steps(0x5EED_1234_ABCD_0001);
+        let mut pending = Pending::default();
+        let (mut list, mut closed) = (Vec::new(), HashSet::new());
+        for _ in 0..20_000 {
+            let r = range(&mut next);
+            match next(4) {
+                0 | 1 => {
+                    pending.push(r);
+                    if !list.contains(&r) {
+                        list.push(r);
+                    }
+                }
+                2 if list.contains(&r) => {
+                    pending.closed.insert(r);
+                    closed.insert(r);
+                }
+                _ => {
+                    pending.retain(|kept| *kept != r);
+                    list.retain(|kept| *kept != r);
+                    closed.remove(&r);
+                }
+            }
+            assert_eq!(pending.contains(&r), list.contains(&r));
+            assert_eq!(pending.closed(&r), closed.contains(&r));
+            // The order declared is the order refreshes walk.
+            assert_eq!(&pending[..], &list[..]);
+            assert_eq!((pending.set.len(), pending.closed.len()), (list.len(), closed.len()));
+        }
+    }
+
+    #[test]
+    fn flights_free_the_same_ranges_in_the_same_order_as_a_plain_map() {
+        let mut next = steps(0x5EED_1234_ABCD_0002);
+        let mut flights = Flights::default();
+        let mut model: HashMap<(usize, usize), (u32, u64)> = HashMap::new();
+        for number in 0..4_000u64 {
+            let mut declared = Vec::new();
+            for _ in 0..next(8) {
+                let r = range(&mut next);
+                flights.declare(r, number);
+                let f = model.entry(r).or_insert((0, 0));
+                if f.0 == 0 || f.1 != number {
+                    *f = (f.0 + 1, number);
+                }
+                if !declared.contains(&r) {
+                    declared.push(r);
+                }
+            }
+            if next(3) != 0 {
+                // (One nobody declared is free at once.)
+                declared.push((number as usize, number as usize + 1));
+                let expected: Vec<_> = declared
+                    .iter()
+                    .filter(|&r| match model.get_mut(r) {
+                        Some(f) if f.0 > 1 => {
+                            f.0 -= 1;
+                            false
+                        }
+                        found => {
+                            if found.is_some() {
+                                model.remove(r);
+                            }
+                            true
+                        }
+                    })
+                    .copied()
+                    .collect();
+                assert_eq!(flights.done(&declared), expected);
+            }
+            assert_eq!(flights.0.len(), model.len());
+            assert!(model.iter().all(|(r, f)| flights.0.get(r) == Some(f)));
+        }
+    }
+
+    #[test]
+    fn a_scratch_list_comes_back_empty_with_its_memory() {
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        list.extend((0..100).map(|i| (i, 1)));
+        let (at, capacity) = (list.as_ptr(), list.capacity());
+        drop(list);
+        for _ in 0..3 {
+            let mut list = Scratch::take(&WATCH_SCRATCH);
+            assert!(list.is_empty());
+            assert_eq!((list.as_ptr(), list.capacity()), (at, capacity));
+            list.push((7, 7));
+        }
+        // The marks' list is another.
+        assert_eq!(Scratch::take(&MARKS_SCRATCH).capacity(), 0);
+    }
+
+    #[test]
+    fn a_scratch_list_used_inside_its_own_use_is_another_list() {
+        let mut outer = Scratch::take(&WATCH_SCRATCH);
+        outer.push((1, 10));
+        {
+            let mut inner = Scratch::take(&WATCH_SCRATCH);
+            assert!(inner.is_empty());
+            inner.push((2, 20));
+            assert_eq!(outer[..], [(1, 10)]);
+        }
+        outer.push((3, 30));
+        assert_eq!(outer[..], [(1, 10), (3, 30)]);
+        drop(outer);
+        assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_is_usable_after_an_unwind() {
+        let unwound = std::panic::catch_unwind(|| {
+            let mut list = Scratch::take(&WATCH_SCRATCH);
+            list.push((1, 1));
+            panic!("inside a use");
+        });
+        assert!(unwound.is_err());
+        assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_grown_by_one_large_range_gives_its_memory_back() {
+        let most = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, u64)>();
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        list.reserve_exact(most);
+        assert_eq!(list.capacity(), most);
+        drop(list);
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        assert_eq!(list.capacity(), most);
+        list.reserve_exact(most + 1);
+        drop(list);
+        assert_eq!(Scratch::take(&WATCH_SCRATCH).capacity(), 0);
     }
 }
