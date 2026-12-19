@@ -109,6 +109,13 @@ pub(crate) fn grow_counts_copies() -> bool {
     env_bool(&ON, "LARP_GROW_COUNTS_COPIES", "texture heap growth counts admitted copies")
 }
 
+/// Reuse the detiled mip-zero image for both CPU reads and uploads.
+#[inline]
+pub(crate) fn cpu_mip0_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_CPU_MIP0_ONCE", "CPU-readable mip zero detiled once")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

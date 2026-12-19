@@ -491,6 +491,10 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();

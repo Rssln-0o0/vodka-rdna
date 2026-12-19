@@ -30,6 +30,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -469,6 +470,7 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    class: usize,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -556,25 +558,33 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let explicit = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
-            .and_then(|n| n.trim().parse::<usize>().ok())
-            .map_or_else(
+            .and_then(|n| n.trim().parse::<usize>().ok());
+        let guard = starvation_guard(
+            std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
+            parallelism, ecores, explicit.is_some(),
+        );
+        let workers = explicit.map_or_else(
                 || {
                     let base = dstorage_workers_for(total_ram_gib(), parallelism);
                     if ecores >= 4 { base.min(ecores) } else { base }
                 },
                 |n| n.clamp(1, 64),
             );
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
+        let mut started = 0;
+        for i in 0..workers {
+            // Count successful starts so a failed first spawn cannot lose the guard.
+            let guarded = guard && started == 0;
+            if std::thread::Builder::new()
+                .name(format!("dstorage {i}"))
+                .spawn(move || work(scheduler, guarded))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -607,19 +617,37 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
-    crate::modules::placement::bind_background_ecores(true);
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
+// As in VODKA 0.8.0, give the automatic shared-core pool a limited
+// priority escape. Configured worker counts and dedicated cores keep their policy.
+fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool) -> bool {
+    !explicit && threads <= 12 && ecores == 0
+        && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn urgent_read(guard: bool, class: usize, age: Duration) -> bool {
+    guard && (age >= Duration::from_millis(25) || class >= 2 && age >= Duration::from_millis(8))
+}
+
+fn set_read_priority(priority: i32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: the pseudo-handle belongs to the current worker.
+    if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(priority, error = %std::io::Error::last_os_error(), "dstorage: worker priority change failed");
+        }
+        return false;
     }
+    true
+}
+
+/// A worker: runs the next read of the most deserving queue.
+fn work(scheduler: &'static Scheduler, guard: bool) {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    crate::modules::placement::bind_background_ecores(true);
+    let base = THREAD_PRIORITY_NORMAL;
+    let mut current = base;
+    let _ = set_read_priority(base);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -627,8 +655,17 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        let urgent = guard && job.request.submitted_at.is_some_and(|at| urgent_read(guard, job.class, at.elapsed()));
+        let requested = if urgent { THREAD_PRIORITY_ABOVE_NORMAL } else { base };
+        if current != requested && set_read_priority(requested) {
+            current = requested;
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // End the temporary boost before mip detiling or completion work.
+        if current != base && set_read_priority(base) {
+            current = base;
+        }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -788,6 +825,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            class,
             request,
             into,
             staging,
@@ -832,11 +870,15 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let submitted_at = Instant::now();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(mut request, into) => {
+                    request.submitted_at = Some(submitted_at);
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -998,6 +1040,7 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    submitted_at: Option<Instant>,
 }
 
 impl QueuedRequest {
@@ -1005,7 +1048,7 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self { request, submitted_at: None }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1229,6 +1272,22 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+fn direct_mip_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_DIRECT_MIP_READS").ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn plain_file_direct(options: u64, private_buffer: bool) -> bool {
+    options == 0 && private_buffer
+}
+
+fn file_range_fits(offset: u64, size: u32, length: u64) -> bool {
+    size == 0 || offset.checked_add(u64::from(size)).is_some_and(|end| end <= length)
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -1261,6 +1320,30 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        let private = matches!(into, Some(Destination::Buffer(_)));
+        if plain_file_direct(options, private) && direct_mip_reads() {
+            if size != 0 {
+                // SAFETY: the validated file request holds its source object until completion.
+                let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+                let length = match file.id.as_ref() {
+                    Some(id) => id.size(),
+                    None => file.file.metadata().map_err(|e| fail(from_win32(&e), "querying file length"))?.len(),
+                };
+                if !file_range_fits(request.offset, request.source_size, length) {
+                    return Err(fail(END_OF_FILE, "source range past EOF"));
+                }
+            }
+            // The hold pins private mip memory; landed(false) discards the
+            // buffer if an exact read fails after writing a prefix.
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if !out.is_empty() {
+                        read_into(request, out)?;
+                    }
+                    Ok(size)
+                })
+            }).map(|()| Served::Plain).map_err(|hr| fail(hr, "copying"));
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1647,6 +1730,45 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn direct_plain_read_requires_a_private_mip_buffer_and_valid_range() {
+        assert!(plain_file_direct(0, true));
+        assert!(!plain_file_direct(0, false));
+        for options in [MEMORY_SOURCE, ZLIB, BCPACK, PAGE_DESTINATION] {
+            assert!(!plain_file_direct(options, true));
+        }
+        assert!(file_range_fits(128, 32, 160));
+        assert!(!file_range_fits(128, 33, 160));
+        assert!(!file_range_fits(u64::MAX - 1, 3, u64::MAX));
+        assert!(file_range_fits(u64::MAX, 0, 0));
+    }
+
+    #[test]
+    fn starvation_escape_is_bounded_by_automatic_shared_pool_and_read_age() {
+        assert!(starvation_guard(None, 12, 0, false));
+        for value in ["0", " off ", "FALSE", "no"] {
+            assert!(!starvation_guard(Some(value), 12, 0, false));
+        }
+        assert!(!starvation_guard(None, 13, 0, false));
+        assert!(!starvation_guard(None, 12, 4, false));
+        assert!(!starvation_guard(None, 12, 0, true));
+        for (class, ms, expected) in [(0, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {
+            let age = Duration::from_millis(ms);
+            assert_eq!(urgent_read(true, class, age), expected);
+            assert!(!urgent_read(false, class, age));
+        }
+    }
+
+    #[test]
+    fn submit_stamps_read_age_and_job_keeps_lane_class() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        push_read(&mut lanes, 1, 4096);
+        let job = lanes.start().unwrap();
+        assert_eq!(job.class, 2);
+        assert!(job.request.submitted_at.is_some());
+    }
 
     #[test]
     fn yield_switch_is_off_by_default_and_capped() {
