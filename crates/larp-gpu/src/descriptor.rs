@@ -1337,15 +1337,20 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
 /// ([`Stripe`]).
 #[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_striped(handle, || read_words::<N>(handle), false)
+}
+
+#[inline]
+fn read_striped<T>(handle: u64, mut read: impl FnMut() -> T, _retried: bool) -> T {
     use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
-    let mut again = false;
+    let mut again = _retried;
     let mut spins = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before & STRIPE_WRITERS == 0 {
-            let words = read_words::<N>(handle);
+            let words = read();
             // The words are read before the stripe is read again. On x86-64 TSO
             // loads are already ordered with respect to later loads, so a compiler
             // fence suffices without emitting an extra barrier; other architectures
@@ -1649,6 +1654,68 @@ pub(crate) enum DecodedRecord {
 pub(crate) fn record_words(handle: u64) -> [u64; 4] {
     // SAFETY: Both arrays have the same size and every bit pattern is valid.
     unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
+/// Limit speculative snapshots to a small stack batch; each slot is
+/// validated independently, and contended slots use the normal retry path.
+pub(crate) const RECORD_BATCH: usize = 32;
+
+#[inline]
+fn snapshot_words(handle: u64) -> [u64; 4] {
+    // SAFETY: both arrays are 32 bytes and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_words::<8>(handle)) }
+}
+
+/// Only entries inside the caller's live view heap may be read. Others
+/// receive the same zero record as the scalar table builder.
+pub(crate) fn read_table_records(table: u64, entries: &[u32], in_heap: u32, out: &mut [[u64; 4]]) {
+    read_records_batch(entries, out, |entry| {
+        let index = entry & crate::tablefill::INDEX;
+        if table != 0 && index < in_heap {
+            table.checked_add(u64::from(index) * 32).unwrap_or(0)
+        } else {
+            0
+        }
+    }, snapshot_words);
+}
+
+fn read_records_batch(
+    entries: &[u32],
+    out: &mut [[u64; 4]],
+    handle_of: impl Fn(u32) -> u64,
+    mut read: impl FnMut(u64) -> [u64; 4],
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    assert_eq!(entries.len(), out.len());
+    assert!(entries.len() <= RECORD_BATCH);
+    let mut pending: [(Option<&AtomicU64>, u64); RECORD_BATCH] = [(None, 0); RECORD_BATCH];
+    for ((entry, words), slot) in entries.iter().zip(out.iter_mut()).zip(&mut pending) {
+        let handle = handle_of(*entry);
+        if handle == 0 || handle > u64::MAX - 31 {
+            *words = [0; 4];
+            continue;
+        }
+        let counter = stripe(handle);
+        let before = counter.load(Ordering::Acquire);
+        *slot = (Some(counter), before);
+        if before & STRIPE_WRITERS == 0 {
+            *words = read(handle);
+        }
+    }
+    // As in read_record, keep record loads before the second stripe loads.
+    // A batch amortizes this ordering across all of its independent records.
+    #[cfg(target_arch = "x86_64")]
+    std::sync::atomic::compiler_fence(Ordering::Acquire);
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::Acquire);
+    for ((entry, words), (counter, before)) in entries.iter().zip(out).zip(pending) {
+        if let Some(counter) = counter
+            && (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
+        {
+            let handle = handle_of(*entry);
+            *words = read_striped(handle, || read(handle), true);
+        }
+    }
 }
 
 /// Decodes a valid view slot record from 4 pre-read `u64` words.
@@ -2035,6 +2102,50 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod placed_view_tests {
     use super::*;
+
+    #[test]
+    fn batched_records_match_scalar_reads_and_clear_out_of_bounds() {
+        #[repr(align(32))]
+        struct Table([[u32; 8]; RECORD_BATCH]);
+        let mut table = Table([[0; 8]; RECORD_BATCH]);
+        for (i, slot) in table.0.iter_mut().enumerate() {
+            *slot = [VIEW_TAG, i as u32, 23, 1, 2, 3, 4, 5];
+        }
+        let base = table.0.as_ptr() as u64;
+        let entries = [1, 0, 1, 31, 32, 3];
+        let mut out = [[u64::MAX; 4]; 6];
+        read_table_records(base, &entries, 32, &mut out);
+        for (i, entry) in entries.into_iter().enumerate() {
+            let scalar = if entry < 32 { record_words(base + u64::from(entry) * 32) } else { [0; 4] };
+            assert_eq!(out[i], scalar);
+        }
+        let entries = std::array::from_fn::<_, RECORD_BATCH, _>(|i| i as u32);
+        let mut out = [[0; 4]; RECORD_BATCH];
+        read_table_records(base, &entries, 32, &mut out);
+        assert_eq!(out[31], record_words(base + 31 * 32));
+    }
+
+    #[test]
+    fn batched_read_retries_a_record_changed_during_snapshot() {
+        let handle = 0x1234_1000;
+        let mut out = [[0; 4]; 2];
+        let mut calls = 0;
+        read_records_batch(&[0, 1], &mut out, |entry| handle + u64::from(entry) * 32, |address| {
+            if address == handle {
+                calls += 1;
+                if calls == 1 {
+                    // The first snapshot meets a completed layer write.
+                    drop(writing(handle));
+                    return [1; 4];
+                }
+                [2; 4]
+            } else {
+                [3; 4]
+            }
+        });
+        assert_eq!(out, [[2; 4], [3; 4]]);
+        assert!(calls >= 2);
+    }
 
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {

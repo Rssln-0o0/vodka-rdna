@@ -6500,11 +6500,23 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            const BATCH: usize = crate::descriptor::RECORD_BATCH;
+            let batch_reads = crate::perf_flags::descriptor_batch_reads() && built.entries.len() > 1;
+            let mut snapshots = [[0; 4]; BATCH];
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
-                let record = title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k)));
+                let record = if batch_reads {
+                    let offset = i % BATCH;
+                    if offset == 0 {
+                        let end = (i + BATCH).min(built.entries.len());
+                        crate::descriptor::read_table_records(table, &built.entries[i..end], in_heap, &mut snapshots[..end - i]);
+                    }
+                    snapshots[offset]
+                } else {
+                    title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k)))
+                };
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).

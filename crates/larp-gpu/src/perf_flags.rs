@@ -109,6 +109,13 @@ pub(crate) fn grow_counts_copies() -> bool {
     env_bool(&ON, "LARP_GROW_COUNTS_COPIES", "texture heap growth counts admitted copies")
 }
 
+/// Snapshot descriptor table entries in small batches before decoding.
+#[inline]
+pub(crate) fn descriptor_batch_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_DESCRIPTOR_BATCH_READS", "batched descriptor table snapshots")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
