@@ -1079,6 +1079,36 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// title between frames when recording is quiescent (GlobalTables).
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const GLOBAL_TABLE_BLOCKS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobalTablePath {
+    Bypass,
+    Legacy,
+    PerBlock,
+}
+
+fn global_table_path(enabled: bool, blocks: usize, index: usize) -> GlobalTablePath {
+    if index >= blocks {
+        // Zero means an incomplete installation. The hooked bind must
+        // behave just like the original without sampling an unhooked setter.
+        GlobalTablePath::Bypass
+    } else if !enabled || blocks > GLOBAL_TABLE_BLOCKS {
+        GlobalTablePath::Legacy
+    } else {
+        GlobalTablePath::PerBlock
+    }
+}
+
+fn global_table_gate_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO"))
+}
+
+fn global_table_gate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| global_table_gate_setting(std::env::var("LARP_GLOBAL_TABLE_GATE").ok().as_deref()))
+}
 
 #[repr(align(64))]
 struct BlockGate(std::sync::RwLock<()>);
@@ -1087,12 +1117,12 @@ struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
-    blocks: [BlockGate; 64],
+    blocks: [BlockGate; GLOBAL_TABLE_BLOCKS],
 }
 
 static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
 thread_local! {
-    /// Stripes this setter already holds exclusively, including its parents.
+    /// Blocks held exclusively by this setter, or all bits for a legacy bind.
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1100,8 +1130,41 @@ impl GlobalTableGate {
     const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
-            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; GLOBAL_TABLE_BLOCKS],
         }
+    }
+
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, ()> {
+        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        match self.writer.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if waited.is_power_of_two() {
+                    tracing::debug!(
+                        "global tables: a frame's first bind found another thread in one {waited} times so far, of {} first binds",
+                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed)
+                    );
+                }
+                self.writer.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
+
+    // Preserve the previous global writer and lock-free completed bind.
+    fn legacy_bind<D, R>(&self, written: impl Fn() -> bool, drain: impl FnOnce() -> D, bind: impl FnOnce() -> R) -> R {
+        if written() || GLOBAL_TABLE_INSIDE.get() != 0 {
+            return bind();
+        }
+        let held = self.lock_writer();
+        let drained = drain();
+        GLOBAL_TABLE_INSIDE.set(u64::MAX);
+        let result = bind();
+        GLOBAL_TABLE_INSIDE.set(0);
+        drop(drained);
+        drop(held);
+        result
     }
 
     #[inline]
@@ -1112,9 +1175,9 @@ impl GlobalTableGate {
         drain: impl FnOnce() -> D,
         bind: impl FnOnce() -> R,
     ) -> R {
-        let stripe = index % self.blocks.len();
-        let gate = &self.blocks[stripe].0;
-        let bit = 1u64 << stripe;
+        // The policy selects this path only when each block has its own gate.
+        let gate = &self.blocks[index].0;
+        let bit = 1u64 << index;
         let inside = GLOBAL_TABLE_INSIDE.get();
         if inside & bit != 0 {
             return bind();
@@ -1134,7 +1197,7 @@ impl GlobalTableGate {
         // Never wait for the writer while holding a stripe: the current
         // setter may need that stripe recursively. Recheck under the writer
         // before draining, and release it before a losing caller binds.
-        let writer = (inside == 0).then(|| self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+        let writer = (inside == 0).then(|| self.lock_writer());
         if written() {
             drop(writer);
             return bind();
@@ -1158,27 +1221,52 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    GLOBAL_TABLE_GATE.bind(
-        index,
-        || {
-            index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
-                // SAFETY: this build's byte per block, protected against
-                // both bind functions by the stripe or the writer lock.
-                // The title clears the byte between frames, so read it anew on each check.
-                && unsafe {
-                    let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
-                    (address as *const u8).read_volatile()
-                } & 1 != 0
-        },
-        larp_hle::thin_drain,
-        || original(context, block),
-    )
+    let blocks = GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire);
+    let path = global_table_path(global_table_gate_enabled(), blocks, index);
+    let written = || {
+        // SAFETY: both hooks are installed and index is in the title's byte array.
+        // The title clears the byte between frames, so read it anew each time.
+        let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
+        (unsafe { (address as *const u8).read_volatile() }) & 1 != 0
+    };
+    match path {
+        GlobalTablePath::Bypass => original(context, block),
+        GlobalTablePath::Legacy => GLOBAL_TABLE_GATE.legacy_bind(written, larp_hle::thin_drain, || original(context, block)),
+        GlobalTablePath::PerBlock => GLOBAL_TABLE_GATE.bind(index, written, larp_hle::thin_drain, || original(context, block)),
+    }
 }
 
 #[cfg(test)]
 mod global_table_tests {
     use super::*;
     use std::sync::{Barrier, atomic::AtomicBool};
+
+    #[test]
+    fn global_table_policy_bypasses_partial_installations_and_avoids_stripe_aliases() {
+        for enabled in [false, true] {
+            assert_eq!(global_table_path(enabled, 0, 0), GlobalTablePath::Bypass);
+            assert_eq!(global_table_path(enabled, 62, 62), GlobalTablePath::Bypass);
+            assert_eq!(global_table_path(enabled, 65, 64), GlobalTablePath::Legacy);
+        }
+        assert_eq!(global_table_path(true, 62, 61), GlobalTablePath::PerBlock);
+        assert_eq!(global_table_path(false, 62, 61), GlobalTablePath::Legacy);
+        for value in [Some("0"), Some(" off "), Some("false"), Some("NO")] {
+            assert!(!global_table_gate_setting(value));
+        }
+        assert!(global_table_gate_setting(None));
+    }
+
+    #[test]
+    fn legacy_completed_bind_does_not_drain_or_wait_for_writer() {
+        let gate = GlobalTableGate::new();
+        let held = gate.writer.lock().unwrap();
+        gate.legacy_bind(|| true, || panic!("completed block drained"), || ());
+        drop(held);
+        gate.legacy_bind(|| false, || (), || {
+            gate.legacy_bind(|| false, || panic!("nested bind drained"), || ());
+        });
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
+    }
 
     #[test]
     fn six_binders_publish_once_per_reset_even_when_the_byte_repeats() {
@@ -1293,10 +1381,12 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
             }
         }
     }
-    // An unhooked setter does not participate in the stripe protocol.
-    // On partial installation keep the hooked path conservative and
-    // never sample a byte that the other function could write unsynchronized.
+    // An unhooked setter cannot publish through our gate. Bypass the
+    // optimization if either detour failed instead of draining on every bind.
     GLOBAL_TABLE_WRITTEN[1].store(if complete { tables.blocks } else { 0 }, Ordering::Release);
+    if !complete {
+        tracing::warn!("global tables: partial installation; using original binds");
+    }
 }
 
 /// The two fill functions as they were (graphics, async compute).

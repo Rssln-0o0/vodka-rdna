@@ -1673,6 +1673,36 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
     u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
 }
 
+type TableRecordBatch = [[u64; 4]; crate::descriptor::RECORD_BATCH];
+
+/// The record used to build this table entry, with either scalar or batched
+/// snapshots. Only allocate the batch buffer for a multi-entry batched build.
+#[inline]
+fn table_build_record(
+    table: u64,
+    entries: &[u32],
+    in_heap: u32,
+    i: usize,
+    snapshots: Option<&mut TableRecordBatch>,
+) -> [u64; 4] {
+    if let Some(snapshots) = snapshots {
+        const BATCH: usize = crate::descriptor::RECORD_BATCH;
+        let offset = i % BATCH;
+        if offset == 0 {
+            let end = (i + BATCH).min(entries.len());
+            crate::descriptor::read_table_records(table, &entries[i..end], in_heap, &mut snapshots[..end - i]);
+        }
+        snapshots[offset]
+    } else {
+        let k = entries[i] & crate::tablefill::INDEX;
+        if k < in_heap {
+            crate::descriptor::record_words(table + u64::from(k) * 32)
+        } else {
+            [0; 4]
+        }
+    }
+}
+
 /// A table's constant view of `size` bytes at `address` inside a piece
 /// (`crate::pieces`), not on 256 bytes of its buffer: where no program was
 /// declared to write the piece, its bytes are its system copy's, read into
@@ -6500,23 +6530,13 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
-            const BATCH: usize = crate::descriptor::RECORD_BATCH;
             let batch_reads = crate::perf_flags::descriptor_batch_reads() && built.entries.len() > 1;
-            let mut snapshots = [[0; 4]; BATCH];
+            let mut snapshots = batch_reads.then(|| [[0; 4]; crate::descriptor::RECORD_BATCH]);
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
-                let record = if batch_reads {
-                    let offset = i % BATCH;
-                    if offset == 0 {
-                        let end = (i + BATCH).min(built.entries.len());
-                        crate::descriptor::read_table_records(table, &built.entries[i..end], in_heap, &mut snapshots[..end - i]);
-                    }
-                    snapshots[offset]
-                } else {
-                    title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k)))
-                };
+                let record = table_build_record(table, &built.entries, in_heap, i, snapshots.as_mut());
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -8729,6 +8749,26 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_build_records_agree_with_batching_on_and_off() {
+        const BATCH: usize = crate::descriptor::RECORD_BATCH;
+        #[repr(align(32))]
+        struct Table([[u64; 4]; BATCH + 2]);
+        let mut table = Table([[0; 4]; BATCH + 2]);
+        for (i, record) in table.0.iter_mut().enumerate() {
+            *record = [i as u64, 10, 20, 30];
+        }
+        let base = table.0.as_ptr() as u64;
+        let mut entries: Vec<u32> = (0..BATCH as u32 + 2).map(|k| k | (1 << crate::tablefill::CLASS_SHIFT)).collect();
+        entries.extend([1, crate::tablefill::INDEX]);
+        let mut snapshots = [[0; 4]; BATCH];
+        for i in 0..entries.len() {
+            let scalar = table_build_record(base, &entries, table.0.len() as u32, i, None);
+            let batch = table_build_record(base, &entries, table.0.len() as u32, i, Some(&mut snapshots));
+            assert_eq!(batch, scalar);
+        }
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
