@@ -2187,6 +2187,8 @@ pub(crate) struct HostList {
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
+    /// Freshly closed or cleared by release and untouched since.
+    clean: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
@@ -7269,6 +7271,7 @@ impl Host {
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
+                clean: std::sync::atomic::AtomicBool::new(!open),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -11769,8 +11772,19 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if self.clean.load(Ordering::Acquire)
+            && !self.pending_close()
+            && self.dirty.load(Ordering::Relaxed) == 0
+            && self.repeat.load(Ordering::Relaxed) == 0
+        {
+            debug_assert!(self.released());
+            // Keep the per-reset recording identity and first-use accounting.
+            self._alive.used();
+            self.id.store(fresh_id(), Ordering::Relaxed);
+        } else {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -11813,6 +11827,7 @@ impl HostList {
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        self.clean.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -11903,6 +11918,7 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+        self.clean.store(true, Ordering::Release);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -12495,6 +12511,7 @@ impl HostList {
 
     /// A submission takes this host list for a title list holding `repeat`.
     pub(crate) fn mark(&self, repeat: Repeat) {
+        self.clean.store(false, Ordering::Relaxed);
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
     }

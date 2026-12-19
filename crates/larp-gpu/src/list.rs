@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Mutex<DrawState>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -136,6 +136,34 @@ struct List {
     thin: thin::Front,
 }
 
+/// The fresh marker shares the draw-state lock. Any recording access must
+/// invalidate it, including table retirement and deferred upload replay.
+#[derive(Default)]
+struct DrawState {
+    state: crate::draw::State,
+    fresh: bool,
+}
+
+impl DrawState {
+    fn recording(&mut self) -> &mut crate::draw::State {
+        self.fresh = false;
+        &mut self.state
+    }
+
+    fn replace_with_spare(&mut self, spare: crate::draw::State) -> crate::draw::State {
+        self.fresh = true;
+        std::mem::replace(&mut self.state, spare)
+    }
+
+    fn reset(&mut self, pipeline: This) {
+        if std::mem::take(&mut self.fresh) {
+            self.state.reset_clean(pipeline);
+        } else {
+            self.state.reset(pipeline);
+        }
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -148,6 +176,10 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_draw_state(this, |host, state| f(host, state.recording()));
+}
+
+fn with_draw_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut DrawState)) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     if this.is_null() {
@@ -177,7 +209,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).recording().tables_done();
         }
     }
 }
@@ -262,7 +294,7 @@ pub(crate) fn with_recording<R>(
         let _z = larp_tracy::zone!("with_recording: state lock");
         list.state.lock().unwrap_or_else(|e| e.into_inner())
     };
-    Some(f(host, &mut state))
+    Some(f(host, state.recording()))
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -465,6 +497,7 @@ fn cut(this: This, wait: ValueWait) {
     list.state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .recording()
         .flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
@@ -494,6 +527,7 @@ fn cut(this: This, wait: ValueWait) {
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .recording()
             .replay(host);
         if !open.is_empty() {
             host.note_gpu_work();
@@ -561,6 +595,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     list.state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .recording()
         .flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
@@ -604,6 +639,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .recording()
             .replay(host);
         if !open.is_empty() {
             host.note_gpu_work();
@@ -687,7 +723,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner()).replace_with_spare(spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -785,7 +821,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner()).replace_with_spare(spare);
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -927,7 +963,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.reset(pipeline);
-            std::sync::Mutex::new(state)
+            std::sync::Mutex::new(DrawState { state, fresh: false })
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -965,7 +1001,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+        state.lock().unwrap_or_else(|e| e.into_inner()).recording().flush_kept(host);
         host.close_title();
     }
     S_OK
@@ -992,7 +1028,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
+    with_draw_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
@@ -2536,6 +2572,30 @@ fn rejected_range(
     reject_out_of_range
         && argument_bytes.is_some()
         && (address.is_none() || (!count_is_null && counter.is_none()))
+}
+
+#[cfg(test)]
+mod recycled_state_tests {
+    use super::*;
+
+    #[test]
+    fn spare_state_is_fresh_until_reset_or_recording_access() {
+        let mut slot = DrawState { state: Default::default(), fresh: false };
+        slot.replace_with_spare(Default::default());
+        assert!(slot.fresh);
+        slot.reset(std::ptr::null());
+        assert!(!slot.fresh);
+
+        slot.replace_with_spare(Default::default());
+        slot.recording().tables_done();
+        assert!(!slot.fresh);
+        slot.reset(std::ptr::null());
+
+        slot.replace_with_spare(Default::default());
+        slot.recording().upload_block(0x1000, 32);
+        assert!(!slot.fresh);
+        slot.reset(std::ptr::null());
+    }
 }
 
 #[cfg(test)]

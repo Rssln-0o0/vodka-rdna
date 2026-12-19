@@ -2697,6 +2697,21 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Reset a fresh or already-cleared state without clearing its containers again.
+    pub(crate) fn reset_clean(&mut self, pipeline: This) {
+        debug_assert!(
+            self.dynamic.is_empty()
+                && self.held.is_empty()
+                && self.host_pipeline == 0
+                && self.part == 0
+                && !self.tables_gone
+                && !self.dirty_targets
+        );
+        // The default state has pending_replay false; clear sets it true.
+        self.pending_replay = true;
+        self.pipeline = pipeline as usize;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -8717,6 +8732,27 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_clean_matches_reset_on_default_and_cleared_states() {
+        let pipeline = 0x1234usize as This;
+        let mut regular = State::default();
+        regular.reset(pipeline);
+        let mut clean = State::default();
+        clean.reset_clean(pipeline);
+        assert_eq!(clean.pending_replay, regular.pending_replay);
+        assert_eq!(clean.pipeline, regular.pipeline);
+        assert_eq!(clean.part, regular.part);
+        assert_eq!(clean.tables_gone, regular.tables_gone);
+        assert_eq!(clean.dirty_targets, regular.dirty_targets);
+
+        clean.set_quad_mask(0x55);
+        clean.clear();
+        clean.reset_clean(pipeline);
+        assert!(clean.pending_replay);
+        assert_eq!(clean.pipeline, pipeline as usize);
+        assert!(clean.quad_mask.is_none());
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
