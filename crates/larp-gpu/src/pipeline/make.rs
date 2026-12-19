@@ -2161,7 +2161,7 @@ enum MemoryThrottle {
 
 fn parse_memory_throttle(value: Option<&str>) -> MemoryThrottle {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("0" | "off" | "false") => MemoryThrottle::Disabled,
+        Some("0" | "off" | "false" | "no" | "none" | "disabled") => MemoryThrottle::Disabled,
         Some("legacy") => MemoryThrottle::Legacy,
         _ => MemoryThrottle::Staged,
     }
@@ -2190,8 +2190,7 @@ impl BulkLimit {
     fn update(self, available: Option<(u64, u64)>, policy: MemoryThrottle) -> Self {
         let headroom = match (policy, available) {
             (MemoryThrottle::Disabled, _) => return Self::Full,
-            (MemoryThrottle::Legacy, Some((commit, _))) => Some(commit),
-            (MemoryThrottle::Staged, Some((commit, phys))) => Some(commit.min(phys)),
+            (_, Some((commit, phys))) => Some(commit.min(phys)),
             (_, None) => None,
         };
         if policy == MemoryThrottle::Legacy {
@@ -2228,6 +2227,12 @@ fn effective_compile_slots_for(
     available: Option<(u64, u64)>,
     policy: MemoryThrottle,
 ) -> usize {
+    // Before staged throttling, offline preparation checked commit only.
+    let available = if policy == MemoryThrottle::Legacy {
+        available.map(|(commit, _)| (commit, commit))
+    } else {
+        available
+    };
     BulkLimit::Full.update(available, policy).slots(max_threads)
 }
 
@@ -2640,6 +2645,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_live_bulk_limits_respect_both_memory_limits() {
+        let full = BulkLimit::Full;
+        for (commit, phys) in [(8 * GIB, 0), (0, 8 * GIB)] {
+            let low = full.update(Some((commit, phys)), MemoryThrottle::Legacy);
+            assert_eq!(low, BulkLimit::Low);
+            assert_eq!(low.slots(8), 2);
+            assert_eq!(low.update(Some((8 * GIB, RESUME_BYTES - 1)), MemoryThrottle::Legacy), BulkLimit::Low);
+            assert_eq!(low.update(Some((RESUME_BYTES - 1, 8 * GIB)), MemoryThrottle::Legacy), BulkLimit::Low);
+            assert_eq!(low.update(Some((RESUME_BYTES, RESUME_BYTES)), MemoryThrottle::Legacy), BulkLimit::Full);
+        }
+    }
+
+    #[test]
     fn bulk_workers_recheck_headroom_before_claiming_the_only_job() {
         for (commit, phys) in [(8 * GIB, 842 << 20), (296 << 20, 8 * GIB)] {
             let mut queue = Queue::new();
@@ -2693,6 +2711,9 @@ mod tests {
         assert_eq!(parse_memory_throttle(Some("0")), MemoryThrottle::Disabled);
         assert_eq!(parse_memory_throttle(Some(" OFF ")), MemoryThrottle::Disabled);
         assert_eq!(parse_memory_throttle(Some("legacy")), MemoryThrottle::Legacy);
+        for value in ["no", "none", "disabled"] {
+            assert_eq!(parse_memory_throttle(Some(value)), MemoryThrottle::Disabled);
+        }
     }
 
     #[test]
